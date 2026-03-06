@@ -1,0 +1,33 @@
+{
+  "name": "pumpfun-bundler-buysell",
+  "version": "1.0.0",
+  "description": "Pump.fun bundler: one wallet sells, 1-4 wallets buy (ratio or random split, optional extra)",
+  "type": "module",
+  "scripts": {
+    "start": "tsx index.ts",
+    "tsc": "tsc --noEmit",
+    "create-wallets": "tsx scripts/create-wallets-and-ata.ts create-wallets",
+    "create-ata": "tsx scripts/create-wallets-and-ata.ts create-ata",
+    "buy-token-seller": "tsx scripts/buy-token-seller.ts",
+    "buyer-token-seller": "tsx scripts/buy-token-seller.ts",
+    "distribute-sol": "tsx scripts/distribute-sol.ts",
+    "sell-all-and-gather": "tsx scripts/sell-all-and-gather.ts",
+    "regenerate-buyer-wallets": "tsx scripts/regenerate-buyer-wallets.ts",
+    "send-main-to-address": "tsx scripts/send-main-to-address.ts"
+  },
+  "dependencies": {
+    "@pump-fun/pump-sdk": "^1.27.0",
+    "@solana/spl-token": "^0.4.0",
+    "@solana/web3.js": "^1.89.1",
+    "bn.js": "^5.2.1",
+    "bs58": "^6.0.0",
+    "dotenv": "^16.4.1"
+  },
+  "devDependencies": {
+    "@types/bn.js": "^5.1.5",
+    "@types/node": "^20.0.0",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.21.0",
+    "typescript": "^5.3.3"
+  }
+}
