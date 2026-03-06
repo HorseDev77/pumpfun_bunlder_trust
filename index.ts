@@ -39,9 +39,9 @@ import {
 } from "./utils/pumpSwap.js";
 import bs58 from "bs58";
 import {
-  createBloxRouteTipInstruction,
-  sendBloxRouteBundle,
-} from "./utils/bloxroute.js";
+  createJitoTipInstruction,
+  sendJitoBundle,
+} from "./utils/jito.js";
 
 const PRESIMULATE = process.env.PRESIMULATE === "1" || process.env.PRESIMULATE === "true";
 
@@ -49,7 +49,7 @@ function getTxSignature(tx: VersionedTransaction): string {
   return bs58.encode(tx.signatures[0]!);
 }
 
-/** Build bundle structure: [tx1 sell, ...buyTxs]. BloxRoute tip in last tx. One buy per tx. */
+/** Build bundle structure: [tx1 sell+close+Jito tip, ...buyTxs]. Jito tip in first tx. One buy per tx. */
 function getBundleLayout(numBuyers: number): { buysPerTx: number[] } {
   return { buysPerTx: Array.from({ length: numBuyers }, () => 1) };
 }
@@ -140,10 +140,11 @@ async function main() {
 
   const { blockhash } = await connection.getLatestBlockhash("confirmed");
 
-  // Tx1: compute + sell + close (BloxRoute tip goes in last tx)
+  // Tx1: compute + Jito tip (must be in first tx) + sell + close
   const tx1Instructions = [
     ComputeBudgetProgram.setComputeUnitLimit({ units: COMPUTE_UNITS }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports }),
+    createJitoTipInstruction(seller.publicKey),
     ...(await getSellInstructions(seller, mint, sellAmount, SLIPPAGE, state)),
     getCloseSellerAtaInstruction(seller.publicKey, mint),
   ];
@@ -154,7 +155,7 @@ async function main() {
   }).compileToV0Message();
   const vTx1 = new VersionedTransaction(msg1);
   vTx1.sign([seller]);
-  console.log("Tx1 size:", vTx1.serialize().length);
+  console.log("Tx1 size (sell+close+Jito tip):", vTx1.serialize().length);
 
   const layout = getBundleLayout(NUM_BUYERS);
   const allTxs: VersionedTransaction[] = [vTx1];
@@ -172,14 +173,10 @@ async function main() {
       process.exit(1);
     }
 
-    const isLastTx = txIdx === layout.buysPerTx.length - 1;
     const txInstructions = [
       ComputeBudgetProgram.setComputeUnitLimit({ units: COMPUTE_UNITS }),
       ComputeBudgetProgram.setComputeUnitPrice({ microLamports }),
     ];
-    if (isLastTx) {
-      txInstructions.push(createBloxRouteTipInstruction(firstBuyerInTx.publicKey));
-    }
 
     const signers: typeof buyerKeypairs[0][] = [];
     for (let i = 0; i < buysInThisTx; i++) {
@@ -211,18 +208,17 @@ async function main() {
     console.log(
       `Tx${txIdx + 2} size:`,
       vTx.serialize().length,
-      `(${buysInThisTx} buy${buysInThisTx > 1 ? "s" : ""}${isLastTx ? "+tip" : ""})`
+      `(${buysInThisTx} buy${buysInThisTx > 1 ? "s" : ""})`
     );
   }
 
   const sigs = allTxs.map((t) => getTxSignature(t));
 
   console.log("\n--- Transaction signatures (lookup on Solscan) ---");
-  console.log("Tx1 (sell+close):", sigs[0]);
+  console.log("Tx1 (sell+close+Jito tip):", sigs[0]);
   console.log("  https://solscan.io/tx/" + sigs[0]);
   for (let i = 1; i < sigs.length; i++) {
-    const tipLabel = i === sigs.length - 1 ? "+tip" : "";
-    console.log(`Tx${i + 1} (buys${tipLabel}):  `, sigs[i]);
+    console.log(`Tx${i + 1} (buys):  `, sigs[i]);
     console.log("  https://solscan.io/tx/" + sigs[i]);
   }
 
@@ -233,7 +229,7 @@ async function main() {
       commitment: "confirmed",
     });
     const err = sim.value.err;
-    const label = i === 0 ? "Tx1 (sell+close)" : `Tx${i + 1} (buys${i === allTxs.length - 1 ? "+tip" : ""})`;
+    const label = i === 0 ? "Tx1 (sell+close+Jito tip)" : `Tx${i + 1} (buys)`;
     if (err) {
       console.error(`  ${label}: SIMULATION FAILED -`, JSON.stringify(err, null, 2));
       if (sim.value.logs) {
@@ -246,19 +242,12 @@ async function main() {
     console.log(`  ${label}: OK${units != null ? ` (${units} CU)` : ""}`);
   }
 
-  console.log("\nSending bundle to BloxRoute...");
+  console.log("\nSending bundle to Jito...");
   try {
-    const result = await sendBloxRouteBundle(allTxs);
-    console.log("\n--- BloxRoute bundle result ---");
-    console.log(JSON.stringify(result, null, 2));
-    if (result.transactions.length > 0) {
-      const allSubmitted = result.transactions.every((t) => t.submitted);
-      console.log(
-        allSubmitted
-          ? "BloxRoute accepted all transactions."
-          : "Some transactions may have failed (submitted: false)."
-      );
-    }
+    const result = await sendJitoBundle(allTxs);
+    console.log("\n--- Jito bundle result ---");
+    if (result.bundleId) console.log("Bundle ID:", result.bundleId);
+    if (result.signatures?.length) console.log("Signatures:", result.signatures.length);
     console.log("\nChecking if txs landed on-chain (waiting 5s)...");
     await new Promise((r) => setTimeout(r, 5000));
     const statuses = await connection.getSignatureStatuses(sigs);
