@@ -13,7 +13,8 @@
     "distribute-sol": "tsx scripts/distribute-sol.ts",
     "sell-all-and-gather": "tsx scripts/sell-all-and-gather.ts",
     "regenerate-buyer-wallets": "tsx scripts/regenerate-buyer-wallets.ts",
-    "send-main-to-address": "tsx scripts/send-main-to-address.ts"
+    "send-main-to-address": "tsx scripts/send-main-to-address.ts",
+    "test-buy-methods": "tsx scripts/test-buy-methods.ts"
   },
   "dependencies": {
     "@pump-fun/pump-sdk": "^1.27.0",

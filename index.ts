@@ -5,6 +5,8 @@ import {
   LAMPORTS_PER_SOL,
   VersionedTransaction,
   TransactionMessage,
+  TransactionInstruction,
+  Keypair,
 } from "@solana/web3.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -17,7 +19,7 @@ import {
   SLIPPAGE,
   PRIORITY_FEE,
   COMPUTE_UNITS,
-  JITO_TX2_BUY_MULTIPLIER,
+  BUY_SOL_COST_MULTIPLIER,
 } from "./constants.js";
 import {
   MINT_ADDRESS,
@@ -34,14 +36,59 @@ import {
   fetchBondingCurveStateForBuy,
   getSellInstructions,
   getCloseSellerAtaInstruction,
-  getBuyInstructions,
   estimateBuySolAmounts,
 } from "./utils/pumpSwap.js";
+import {
+  getBuyInstructionsForMethod,
+  ROUTING_BUY_METHODS,
+  NUM_ROUTING_BUY_METHODS,
+} from "./utils/buyMethods.js";
 import bs58 from "bs58";
+import BN from "bn.js";
 import {
   createJitoTipInstruction,
   sendJitoBundle,
+  waitForBundleConfirmation,
 } from "./utils/jito.js";
+
+/**
+ * Locally simulate bonding curve state after a sell (constant product: k = vSol * vToken).
+ * Returns a cloned bondingCurve with updated reserves.
+ */
+function simulateSellOnCurve(bc: any, tokenAmount: BN): any {
+  const vSol = new BN(bc.virtualSolReserves.toString());
+  const vToken = new BN(bc.virtualTokenReserves.toString());
+  const k = vSol.mul(vToken);
+  const newVToken = vToken.add(tokenAmount);
+  const newVSol = k.div(newVToken);
+  const solOut = vSol.sub(newVSol);
+  return {
+    ...bc,
+    virtualSolReserves: newVSol,
+    virtualTokenReserves: newVToken,
+    realSolReserves: new BN(bc.realSolReserves.toString()).sub(solOut),
+    realTokenReserves: new BN(bc.realTokenReserves.toString()).add(tokenAmount),
+  };
+}
+
+/**
+ * Locally simulate bonding curve state after a buy.
+ */
+function simulateBuyOnCurve(bc: any, tokenAmount: BN): any {
+  const vSol = new BN(bc.virtualSolReserves.toString());
+  const vToken = new BN(bc.virtualTokenReserves.toString());
+  const k = vSol.mul(vToken);
+  const newVToken = vToken.sub(tokenAmount);
+  const newVSol = k.div(newVToken);
+  const solCost = newVSol.sub(vSol);
+  return {
+    ...bc,
+    virtualSolReserves: newVSol,
+    virtualTokenReserves: newVToken,
+    realSolReserves: new BN(bc.realSolReserves.toString()).add(solCost),
+    realTokenReserves: new BN(bc.realTokenReserves.toString()).sub(tokenAmount),
+  };
+}
 
 const PRESIMULATE = process.env.PRESIMULATE === "1" || process.env.PRESIMULATE === "true";
 
@@ -49,9 +96,32 @@ function getTxSignature(tx: VersionedTransaction): string {
   return bs58.encode(tx.signatures[0]!);
 }
 
-/** Build bundle structure: [tx1 sell+close+Jito tip, ...buyTxs]. Jito tip in first tx. One buy per tx. */
+/** Build bundle structure: [tx1 sell+close, ...buyTxs]. Jito tip in last tx. One buy per tx. */
 function getBundleLayout(numBuyers: number): { buysPerTx: number[] } {
   return { buysPerTx: Array.from({ length: numBuyers }, () => 1) };
+}
+
+/** Recipe to build one tx from a blockhash (so we can rebuild with fresh blockhash before submit). */
+type TxRecipe = {
+  instructions: TransactionInstruction[];
+  payerKey: PublicKey;
+  signers: Keypair[];
+};
+
+function buildTxsFromRecipes(
+  recipes: TxRecipe[],
+  blockhash: string
+): VersionedTransaction[] {
+  return recipes.map(({ instructions, payerKey, signers }) => {
+    const msg = new TransactionMessage({
+      instructions,
+      payerKey,
+      recentBlockhash: blockhash,
+    }).compileToV0Message();
+    const vTx = new VersionedTransaction(msg);
+    vTx.sign(signers);
+    return vTx;
+  });
 }
 
 async function main() {
@@ -116,16 +186,36 @@ async function main() {
     );
   }
 
-  if (PRESIMULATE) {
-    const estimates = estimateBuySolAmounts(
-      parts,
-      state.global,
-      state.bondingCurve,
-      JITO_TX2_BUY_MULTIPLIER
-    );
+  const estimates = estimateBuySolAmounts(
+    parts,
+    state.global,
+    state.bondingCurve,
+    BUY_SOL_COST_MULTIPLIER
+  );
+
+  // Check buyer balances before proceeding
+  const ATA_RENT = 2_100_000;
+  const TX_OVERHEAD = 200_000;
+  let insufficientBuyers = false;
+  console.log("\nBuyer balance check:");
+  for (let i = 0; i < NUM_BUYERS; i++) {
+    const buyer = buyerKeypairs[i]!;
+    const bal = await connection.getBalance(buyer.publicKey);
+    const needed = Number(estimates[i]) + ATA_RENT + TX_OVERHEAD + EXTRA_SOL_BUFFER;
+    const ok = bal >= needed;
+    if (!ok) insufficientBuyers = true;
     console.log(
-      "Presimulation (rough est. at current curve; curve shifts after sell):"
+      `  Buyer ${i + 1} (${buyer.publicKey.toBase58().slice(0, 8)}): ${(bal / LAMPORTS_PER_SOL).toFixed(6)} SOL` +
+      ` (need ~${(needed / LAMPORTS_PER_SOL).toFixed(6)})${ok ? " ✓" : " ✗ INSUFFICIENT"}`
     );
+  }
+  if (insufficientBuyers) {
+    console.error("\nBuyers don't have enough SOL. Run: npx tsx scripts/distribute-sol.ts");
+    process.exit(1);
+  }
+
+  if (PRESIMULATE) {
+    console.log("\nPresimulation (rough est. at current curve; curve shifts after sell):");
     estimates.forEach((lamports, i) => {
       console.log(`  Buyer ${i + 1}: ~${(Number(lamports) / LAMPORTS_PER_SOL).toFixed(6)} SOL`);
     });
@@ -137,99 +227,101 @@ async function main() {
   const microLamports = Math.floor(
     ((PRIORITY_FEE * LAMPORTS_PER_SOL - 5000) * 1e6) / COMPUTE_UNITS
   );
+  console.log(`Priority fee: ${PRIORITY_FEE} SOL = ${microLamports} microLamports/CU`);
+  console.log(`Jito tip: ${Number(process.env.JITO_TIP_LAMPORTS ?? 1000000) / LAMPORTS_PER_SOL} SOL (in last tx)`);
 
-  const { blockhash } = await connection.getLatestBlockhash("confirmed");
+  let { blockhash } = await connection.getLatestBlockhash("confirmed");
 
-  // Tx1: compute + Jito tip (must be in first tx) + sell + close
-  const tx1Instructions = [
+  const recipes: TxRecipe[] = [];
+
+  // Tx1: compute + jito tip + sell + close
+  const tx1Instructions: TransactionInstruction[] = [
     ComputeBudgetProgram.setComputeUnitLimit({ units: COMPUTE_UNITS }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports }),
     createJitoTipInstruction(seller.publicKey),
     ...(await getSellInstructions(seller, mint, sellAmount, SLIPPAGE, state)),
     getCloseSellerAtaInstruction(seller.publicKey, mint),
   ];
-  const msg1 = new TransactionMessage({
+  recipes.push({
     instructions: tx1Instructions,
     payerKey: seller.publicKey,
-    recentBlockhash: blockhash,
-  }).compileToV0Message();
-  const vTx1 = new VersionedTransaction(msg1);
-  vTx1.sign([seller]);
-  console.log("Tx1 size (sell+close+Jito tip):", vTx1.serialize().length);
+    signers: [seller],
+  });
+
+  // Fetch base state once, then simulate sell + each buy locally so that
+  // each successive buy tx uses the correct post-sell, post-prior-buys price.
+  const buyState = await fetchBondingCurveStateForBuy(mint, buyerKeypairs[0]!.publicKey);
+  if (buyState.bondingCurve.complete) {
+    console.error("Bonding curve completed. Aborting.");
+    process.exit(1);
+  }
+
+  // Simulate sell effect on the bonding curve
+  let simCurve = simulateSellOnCurve(buyState.bondingCurve, new BN(sellAmount.toString()));
+  console.log("  Post-sell simulated price (vSol/vToken):",
+    (Number(simCurve.virtualSolReserves.toString()) / Number(simCurve.virtualTokenReserves.toString())).toExponential(4));
 
   const layout = getBundleLayout(NUM_BUYERS);
-  const allTxs: VersionedTransaction[] = [vTx1];
   let buyerIdx = 0;
 
   for (let txIdx = 0; txIdx < layout.buysPerTx.length; txIdx++) {
     const buysInThisTx = layout.buysPerTx[txIdx]!;
     const firstBuyerInTx = buyerKeypairs[buyerIdx]!;
-    const buyState = await fetchBondingCurveStateForBuy(
-      mint,
-      firstBuyerInTx.publicKey
-    );
-    if (buyState.bondingCurve.complete) {
-      console.error("Bonding curve completed. Aborting.");
-      process.exit(1);
-    }
 
-    const txInstructions = [
+    const txInstructions: TransactionInstruction[] = [
       ComputeBudgetProgram.setComputeUnitLimit({ units: COMPUTE_UNITS }),
       ComputeBudgetProgram.setComputeUnitPrice({ microLamports }),
     ];
 
-    const signers: typeof buyerKeypairs[0][] = [];
+    const methodIndex = Math.floor(Math.random() * NUM_ROUTING_BUY_METHODS);
+    const methodName = ROUTING_BUY_METHODS[methodIndex];
+    console.log(`  Tx${txIdx + 2} using buy method: ${methodName} (random index ${methodIndex})`);
+
+    const signers: Keypair[] = [];
+    const context = {
+      global: buyState.global,
+      bondingCurveAccountInfo: buyState.bondingCurveAccountInfo,
+      bondingCurve: simCurve,
+    };
     for (let i = 0; i < buysInThisTx; i++) {
       const buyer = buyerKeypairs[buyerIdx]!;
       signers.push(buyer);
-      const buyIxs = await getBuyInstructions(
+      const buyIxs = await getBuyInstructionsForMethod(
+        methodIndex,
         buyer,
         mint,
         parts[buyerIdx]!,
         SLIPPAGE,
-        buyState.global,
-        buyState.bondingCurveAccountInfo,
-        buyState.bondingCurve,
-        JITO_TX2_BUY_MULTIPLIER,
+        context,
+        BUY_SOL_COST_MULTIPLIER,
         EXTRA_SOL_BUFFER
       );
       txInstructions.push(...buyIxs);
+
+      // Advance simulated curve so the next buy sees the price impact of this buy
+      simCurve = simulateBuyOnCurve(simCurve, new BN(parts[buyerIdx]!.toString()));
       buyerIdx++;
     }
 
-    const msg = new TransactionMessage({
+    recipes.push({
       instructions: txInstructions,
       payerKey: firstBuyerInTx.publicKey,
-      recentBlockhash: blockhash,
-    }).compileToV0Message();
-    const vTx = new VersionedTransaction(msg);
-    vTx.sign(signers);
-    allTxs.push(vTx);
-    console.log(
-      `Tx${txIdx + 2} size:`,
-      vTx.serialize().length,
-      `(${buysInThisTx} buy${buysInThisTx > 1 ? "s" : ""})`
-    );
+      signers,
+    });
   }
 
-  const sigs = allTxs.map((t) => getTxSignature(t));
-
-  console.log("\n--- Transaction signatures (lookup on Solscan) ---");
-  console.log("Tx1 (sell+close+Jito tip):", sigs[0]);
-  console.log("  https://solscan.io/tx/" + sigs[0]);
-  for (let i = 1; i < sigs.length; i++) {
-    console.log(`Tx${i + 1} (buys):  `, sigs[i]);
-    console.log("  https://solscan.io/tx/" + sigs[i]);
-  }
-
+  // --- Simulate all txs first ---
+  console.log(`\nRecipes: ${recipes.length} (expect ${NUM_BUYERS + 1})`);
+  recipes.forEach((r, i) => console.log(`  Recipe ${i}: ${r.instructions.length} instructions, payer=${r.payerKey.toBase58().slice(0, 8)}`));
+  const allTxsSim = buildTxsFromRecipes(recipes, blockhash);
   console.log("\nSimulating each tx before send...");
-  for (let i = 0; i < allTxs.length; i++) {
-    const sim = await connection.simulateTransaction(allTxs[i]!, {
+  for (let i = 0; i < allTxsSim.length; i++) {
+    const sim = await connection.simulateTransaction(allTxsSim[i]!, {
       sigVerify: false,
       commitment: "confirmed",
     });
     const err = sim.value.err;
-    const label = i === 0 ? "Tx1 (sell+close+Jito tip)" : `Tx${i + 1} (buys)`;
+    const label = i === 0 ? "Tx1 (sell+close)" : `Tx${i + 1} (buy)`;
     if (err) {
       console.error(`  ${label}: SIMULATION FAILED -`, JSON.stringify(err, null, 2));
       if (sim.value.logs) {
@@ -242,33 +334,38 @@ async function main() {
     console.log(`  ${label}: OK${units != null ? ` (${units} CU)` : ""}`);
   }
 
-  console.log("\nSending bundle to Jito...");
-  try {
-    const result = await sendJitoBundle(allTxs);
-    console.log("\n--- Jito bundle result ---");
-    if (result.bundleId) console.log("Bundle ID:", result.bundleId);
-    if (result.signatures?.length) console.log("Signatures:", result.signatures.length);
-    console.log("\nChecking if txs landed on-chain (waiting 5s)...");
-    await new Promise((r) => setTimeout(r, 5000));
-    const statuses = await connection.getSignatureStatuses(sigs);
-    const landed = statuses.value?.map((s, i) => ({
-      tx: i + 1,
-      sig: sigs[i],
-      found: s !== null,
-      err: s?.err,
-      confirmation: s?.confirmationStatus,
-    }));
-    console.log("Status:", JSON.stringify(landed, null, 2));
-    if (landed?.some((l) => !l.found)) {
-      console.log("\nSome txs not yet on-chain. If they don't land, the bundle may have failed.");
-    }
-    console.log("\nSolscan links:");
-    sigs.forEach((sig, i) => console.log(`  Tx${i + 1}:`, "https://solscan.io/tx/" + sig));
-  } catch (err) {
-    console.error("\n--- Bundle submission failed ---");
-    console.error(err);
-    process.exit(1);
+  // --- Send all txs as one Jito bundle ---
+  const latestBh = await connection.getLatestBlockhash("confirmed");
+  const bundleTxs = buildTxsFromRecipes(recipes, latestBh.blockhash);
+  const sigs = bundleTxs.map((t) => getTxSignature(t));
+
+  console.log("\n=== Sending bundle via Jito ===");
+  console.log("Blockhash:", latestBh.blockhash);
+  sigs.forEach((sig, i) => {
+    const label = i === 0 ? "sell+close" : "buy";
+    console.log(`  Tx${i + 1} (${label}): ${sig}`);
+  });
+
+  const { bundleId } = await sendJitoBundle(bundleTxs);
+  console.log(`Bundle sent. bundleId=${bundleId}`);
+  console.log(`Jito explorer: https://explorer.jito.wtf/bundle/${bundleId}`);
+
+  console.log("\nWaiting for bundle confirmation...");
+  const result = await waitForBundleConfirmation(bundleId);
+
+  if (result.status === "Landed") {
+    console.log(`Bundle LANDED in slot ${result.landedSlot ?? "?"}`);
+  } else if (result.status === "Failed") {
+    console.error("Bundle FAILED.");
+  } else {
+    console.warn(`Bundle status: ${result.status}`);
   }
+
+  console.log("\nSolscan links:");
+  sigs.forEach((sig, i) => {
+    const label = i === 0 ? "sell+close" : "buy";
+    console.log(`  Tx${i + 1} (${label}): https://solscan.io/tx/${sig}`);
+  });
 }
 
 main().catch((err) => {

@@ -15,7 +15,7 @@ import BN from "bn.js";
 import { connection } from "../config.js";
 import { loadWalletsJson } from "../utils/wallets.js";
 import { fetchBondingCurveStateForBuy } from "../utils/pumpSwap.js";
-import { JITO_TX2_BUY_MULTIPLIER } from "../constants.js";
+import { BUY_SOL_COST_MULTIPLIER } from "../constants.js";
 
 const RENT_ATA_LAMPORTS = 2_040_000;
 const RENT_BONDING_CURVE_USER = 2_040_000;
@@ -69,7 +69,7 @@ async function main() {
       bondingCurve: state.bondingCurve,
       amount: tokenAmount,
     });
-    const buySolLamports = Math.ceil(Number(solBn.toString()) * JITO_TX2_BUY_MULTIPLIER);
+    const buySolLamports = Math.ceil(Number(solBn.toString()) * BUY_SOL_COST_MULTIPLIER);
     const extraBuffer = parseInt(process.env.EXTRA_SOL_BUFFER ?? "0", 10) || 0;
     targetLamports =
       buySolLamports +
